@@ -1,0 +1,60 @@
+name: Unzip FILZA-COMPLETO-COMPATIBILIDADE-ATUALIZADA na Raiz
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  unzip_and_flatten:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Extract ZIP, strip nested folders and flatten to root
+        run: |
+          ZIP_FILE="FILZA-COMPLETO-COMPATIBILIDADE-ATUALIZADA.zip"
+          if [ -f "$ZIP_FILE" ]; then
+            echo "Descompactando $ZIP_FILE..."
+            mkdir -p temp_extract
+            unzip -O CP850 -o "$ZIP_FILE" -d temp_extract/ || unzip -o "$ZIP_FILE" -d temp_extract/
+            rm -f "$ZIP_FILE"
+
+            while [ $(find temp_extract -mindepth 1 -maxdepth 1 | wc -l) -eq 1 ] && [ -d "$(find temp_extract -mindepth 1 -maxdepth 1)" ]; do
+              SINGLE_DIR=$(find temp_extract -mindepth 1 -maxdepth 1)
+              shopt -s dotglob
+              mv "$SINGLE_DIR"/* temp_extract/ 2>/dev/null || true
+              mv "$SINGLE_DIR"/.* temp_extract/ 2>/dev/null || true
+              rmdir "$SINGLE_DIR" 2>/dev/null || rm -rf "$SINGLE_DIR"
+            done
+
+            rm -rf temp_extract/.github/workflows 2>/dev/null || true
+
+            shopt -s dotglob
+            cp -r temp_extract/* ./ 2>/dev/null || true
+            cp -r temp_extract/.* ./ 2>/dev/null || true
+            rm -rf temp_extract
+          else
+            echo "Erro: $ZIP_FILE nao encontrado na raiz do repositorio!"
+            exit 1
+          fi
+
+      - name: Commit changes safely
+        run: |
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "github-actions[bot]@users.noreply.github.com"
+
+          git reset HEAD -- .github/workflows/ 2>/dev/null || true
+          git checkout -- .github/workflows/ 2>/dev/null || true
+          git clean -fd .github/workflows/ 2>/dev/null || true
+
+          git add .
+
+          if git diff --staged --quiet; then
+            echo "Nenhuma alteracao detectada para commit."
+          else
+            git commit -m "Fix: Descompacta e aplaina FILZA-COMPLETO-COMPATIBILIDADE-ATUALIZADA.zip na raiz"
+            git push
+          fi
