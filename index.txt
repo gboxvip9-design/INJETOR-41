@@ -1,0 +1,447 @@
+<?php
+declare(strict_types=1);
+require_once dirname(__DIR__) . '/app/bootstrap.php';
+require_once dirname(__DIR__) . '/app/auth.php';
+require_once dirname(__DIR__) . '/app/services.php';
+
+$path = request_path();
+$method = request_method();
+
+// A raiz encaminha URLs não estáticas para este front controller; despache
+// explicitamente a API do painel, que vive em public/ e não na raiz física.
+if ($path === '/global_chat_admin_api.php') {
+    require __DIR__ . '/global_chat_admin_api.php';
+    exit;
+}
+
+require_once dirname(__DIR__) . '/app/social_posts_api.php';
+gbox_posts_dispatch($pdo, $config, $path, $method);
+require_once dirname(__DIR__) . '/app/community_references_api.php';
+gbox_references_dispatch($pdo, $config, $path, $method);
+require_once dirname(__DIR__) . '/app/verified_sellers_api.php';
+gbox_verified_sellers_dispatch($pdo, $path, $method);
+require_once dirname(__DIR__) . '/app/account_api.php';
+gbox_account_dispatch($pdo, $config, $path, $method);
+require_once dirname(__DIR__) . '/app/global_chat_api.php';
+gbox_chat_dispatch($pdo, $config, $path, $method);
+require_once dirname(__DIR__) . '/app/chat_v1_compat_api.php';
+gbox_v1_dispatch($pdo, $config, $path, $method);
+
+$contentLength = (int) ($_SERVER['CONTENT_LENGTH'] ?? 0);
+$postMaxBytes = php_ini_size_bytes((string) ini_get('post_max_size'));
+$currentPage = (string) ($_GET['page'] ?? '');
+$isPatchUpload = in_array($currentPage, ['upload', 'edit_patch'], true)
+    || in_array($path, ['/edit_patch.php', '/public/edit_patch.php'], true);
+if ($method === 'POST' && $isPatchUpload && $postMaxBytes > 0 && $contentLength > $postMaxBytes) {
+    $_SESSION['flash_error'] = 'O arquivo excede post_max_size configurado na hospedagem. Aumente post_max_size para um valor acima de upload_max_filesize e tente novamente.';
+    if ($currentPage === 'edit_patch') {
+        redirect_to('/?page=edit_patch&id=' . rawurlencode((string) ($_GET['id'] ?? '')));
+    }
+    if (in_array($path, ['/edit_patch.php', '/public/edit_patch.php'], true)) {
+        redirect_to('/edit_patch.php?id=' . rawurlencode((string) ($_GET['id'] ?? $_POST['public_id'] ?? '')));
+    }
+    redirect_to('/?page=upload');
+}
+$isSocialPostPage = $currentPage === 'posts';
+if ($method === 'POST' && $isSocialPostPage && $postMaxBytes > 0 && $contentLength > $postMaxBytes) {
+    $_SESSION['flash_error'] = 'A mídia excede post_max_size da hospedagem. Ajuste post_max_size e upload_max_filesize e tente novamente.';
+    redirect_to('/?page=posts');
+}
+
+if ($path === '/health' || $path === '/api/health') {
+    json_out(['ok' => true, 'service' => 'gbox-patch-hub', 'time' => gmdate('c')]);
+}
+
+if (preg_match('#^/api/v1/apps/(gbox|blackmods)/ipa$#D', $path, $releaseRoute) && $method === 'GET') {
+    $product = $releaseRoute[1];
+    $release = trim((string) ($_GET['release'] ?? ''));
+    $expected = get_setting($pdo, 'product_' . $product . '_ipa_file');
+    if (!preg_match('/^[a-f0-9]{32}\\.ipa$/D', $release) || $expected === '' || !hash_equals($expected, $release)) {
+        json_out(['ok' => false, 'detail' => 'IPA indisponível'], 404);
+    }
+    $file = dirname(__DIR__) . '/storage/app-releases/' . $release;
+    if (!is_file($file)) json_out(['ok' => false, 'detail' => 'IPA indisponível'], 404);
+    $version = preg_replace('/[^0-9.]/', '', get_setting($pdo, 'product_' . $product . '_latest_version', 'app')) ?: 'app';
+    $build = preg_replace('/[^0-9]/', '', get_setting($pdo, 'product_' . $product . '_latest_build', ''));
+    $downloadName = strtoupper($product) . '-' . $version . ($build !== '' ? '-' . $build : '') . '.ipa';
+    header('Content-Type: application/octet-stream');
+    header('Content-Disposition: attachment; filename="' . safe_filename($downloadName) . '"');
+    header('Cache-Control: private, no-store');
+    header('X-Content-Type-Options: nosniff');
+    header('Content-Length: ' . filesize($file));
+    readfile($file);
+    exit;
+}
+
+if ($path === '/api/v1/ipa_lock' && $method === 'GET') {
+    $product = strtolower(trim((string) ($_GET['app_id'] ?? '')));
+    if ($product !== '' && !in_array($product, ['gbox', 'blackmods'], true)) {
+        json_out(['ok' => false, 'detail' => 'app_id inválido'], 400);
+    }
+    if ($product === '') {
+        // Clients that do not identify a product keep the legacy global policy.
+        $active = get_setting($pdo, 'ipa_locked', '0') === '1';
+        $lockMessage = get_setting($pdo, 'lock_message') ?: null;
+        $version = [
+            'enforced' => get_setting($pdo, 'app_version_enforced', '0') === '1',
+            'latest_version' => get_setting($pdo, 'app_latest_version') ?: null,
+            'latest_build' => get_setting($pdo, 'app_latest_build') ?: null,
+            'minimum_version' => get_setting($pdo, 'app_minimum_version') ?: null,
+            'minimum_build' => get_setting($pdo, 'app_minimum_build') ?: null,
+            'message' => get_setting($pdo, 'app_update_message') ?: null,
+            'download_url' => get_setting($pdo, 'app_update_url') ?: null,
+            'whatsapp_url' => get_setting($pdo, 'app_whatsapp_url') ?: null,
+        ];
+    } else {
+        $prefix = 'product_' . $product . '_';
+        $active = get_setting($pdo, $prefix . 'ipa_locked', '0') === '1';
+        $lockMessage = get_setting($pdo, $prefix . 'lock_message') ?: null;
+        $release = get_setting($pdo, $prefix . 'ipa_file');
+        $downloadURL = get_setting($pdo, $prefix . 'download_url') ?: null;
+        if ($release !== '' && preg_match('/^[a-f0-9]{32}\\.ipa$/D', $release)) {
+            $downloadURL = rtrim((string) $config['app']['base_url'], '/') . '/api/v1/apps/' . $product . '/ipa?release=' . rawurlencode($release);
+        }
+        $version = [
+            'enforced' => get_setting($pdo, $prefix . 'version_enforced', '0') === '1',
+            'latest_version' => get_setting($pdo, $prefix . 'latest_version') ?: null,
+            'latest_build' => get_setting($pdo, $prefix . 'latest_build') ?: null,
+            'minimum_version' => get_setting($pdo, $prefix . 'minimum_version') ?: null,
+            'minimum_build' => get_setting($pdo, $prefix . 'minimum_build') ?: null,
+            'message' => get_setting($pdo, $prefix . 'update_message') ?: null,
+            'download_url' => $downloadURL,
+            'whatsapp_url' => get_setting($pdo, $prefix . 'whatsapp_url') ?: null,
+        ];
+    }
+    json_out(['active' => $active, 'message' => $lockMessage, 'version_control' => $version]);
+}
+
+if ($path === '/api/v1/check_msg' && $method === 'GET') {
+    $product = strtolower(trim((string) ($_GET['app_id'] ?? '')));
+    if ($product !== '' && !in_array($product, ['gbox', 'blackmods'], true)) {
+        json_out(['ok' => false, 'detail' => 'app_id inválido'], 400);
+    }
+    $message = $product === ''
+        ? get_setting($pdo, 'global_message')
+        : get_setting($pdo, 'product_' . $product . '_global_message');
+    json_out(['msg_id' => $message !== '' ? 1 : 0, 'message' => $message !== '' ? $message : null]);
+}
+
+if ($path === '/api/v1/active_keys_count' && $method === 'GET') {
+    // The license database is external; never report a fabricated local count.
+    json_out(['used_keys' => null, 'count' => null, 'source' => 'external-license-api']);
+}
+
+if ($path === '/api/v1/catalog' && $method === 'GET') {
+    $key = require_client_key($pdo);
+    $rows = $pdo->query('SELECT * FROM patches WHERE active = 1 ORDER BY category ASC, rank_order ASC, id ASC')->fetchAll();
+    $items = [];
+    foreach ($rows as $row) {
+        $token = issue_download_token($pdo, (int) $row['id'], (int) $config['app']['download_token_minutes']);
+        $items[] = public_patch_row($row, $config['app']['base_url'], $token);
+    }
+    $pdo->exec("DELETE FROM download_tokens WHERE expires_at < '" . gmdate('Y-m-d H:i:s') . "'");
+    json_out(['items' => $items, 'key_hint' => $key['key_hint']]);
+}
+
+if (preg_match('#^/api/v1/catalog/(download|image)/([^/]+)$#', $path, $matches) && $method === 'GET') {
+    // Imagens de prévia são somente ilustrações dos patches publicados; ficam
+    // disponíveis por ID público e URL versionada para evitar tokens expirados
+    // e caches de imagem antigos. O pacote continua protegido por token curto.
+    $row = find_patch_by_public_id($pdo, rawurldecode($matches[2]));
+    $token = trim((string) ($_GET['t'] ?? ''));
+    $isDownload = $matches[1] === 'download';
+    if (!$row || !(int) $row['active'] || ($isDownload && !valid_download_token($pdo, (int) $row['id'], $token))) {
+        if ($matches[1] === 'download') {
+            audit($pdo, null, 'download_rejected', rawurldecode($matches[2]), ['reason' => 'expired_or_invalid_token']);
+        }
+        json_out(['ok' => false, 'detail' => 'expired or invalid download'], 404);
+    }
+    if ($matches[1] === 'image') {
+        $file = (string) ($row['preview_path'] ?? '');
+        if (!$file || !is_file($file)) {
+            json_out(['ok' => false, 'detail' => 'image unavailable'], 404);
+        }
+        header('Content-Type: ' . (mime_content_type($file) ?: 'image/jpeg'));
+        header('Cache-Control: public, max-age=300');
+        header('Content-Length: ' . filesize($file));
+        readfile($file);
+        exit;
+    }
+    $file = (string) $row['storage_path'];
+    if (!is_file($file)) {
+        json_out(['ok' => false, 'detail' => 'file unavailable'], 404);
+    }
+    $data = file_get_contents($file);
+    if ($data === false) {
+        json_out(['ok' => false, 'detail' => 'file unavailable'], 404);
+    }
+    $stmt = $pdo->prepare('UPDATE patches SET downloads = downloads + 1, updated_at = ? WHERE id = ?');
+    $stmt->execute([now_utc(), $row['id']]);
+    if (header_value('X-Filza-Transport') === '1') {
+        $data = encrypt_transport($data, client_key(), (string) $row['public_id'], (string) $row['filename']);
+    }
+    audit($pdo, null, 'download', (string) $row['public_id'], ['filename' => $row['filename'], 'device' => device_id()]);
+    header('Content-Type: application/octet-stream');
+    header('Content-Disposition: attachment; filename="' . safe_filename((string) $row['filename']) . '"');
+    header('Cache-Control: private, no-store');
+    header('Content-Length: ' . strlen($data));
+    echo $data;
+    exit;
+}
+
+if ($path === '/api/v1/keys/validate' && $method === 'POST') {
+    $body = request_json();
+    $rawKey = trim((string) ($body['key'] ?? ''));
+    $appId = trim((string) ($body['app_id'] ?? ''));
+    $hwid = trim((string) ($body['hwid'] ?? ''));
+    if ($appId !== $config['app']['app_id'] || $rawKey === '') {
+        json_out(['valid' => false, 'message' => 'Invalid access key']);
+    }
+    $row = active_api_key($pdo, $rawKey, $hwid);
+    if (!$row) {
+        json_out(['valid' => false, 'message' => 'Invalid or expired access key']);
+    }
+    if ($hwid !== '' && empty($row['device_id'])) {
+        $stmt = $pdo->prepare('UPDATE api_keys SET device_id = ?, updated_at = ? WHERE id = ?');
+        $stmt->execute([$hwid, now_utc(), $row['id']]);
+    }
+    json_out(['valid' => true, 'message' => 'Activated successfully', 'expiresAt' => $row['expires_at'], 'expiration' => $row['expires_at'], 'type' => $row['expires_at'] ? 'temporary' : 'lifetime', 'lifetime' => !$row['expires_at']]);
+}
+
+if ($path === '/api/v1/keys/heartbeat' && $method === 'POST') {
+    require_client_key($pdo);
+    json_out(['ok' => true]);
+}
+
+if ($method === 'POST' && isset($_POST['action'])) {
+    $action = (string) $_POST['action'];
+    if ($action === 'login') {
+        if (login_admin($pdo, (string) ($_POST['email'] ?? ''), (string) ($_POST['password'] ?? ''))) {
+            redirect_to('/?page=dashboard');
+        }
+        $_SESSION['flash_error'] = 'Usuário/e-mail ou senha inválidos.';
+        redirect_to('/?page=login');
+    }
+    if ($action === 'logout') {
+        verify_csrf();
+        logout_admin($pdo);
+        redirect_to('/?page=login');
+    }
+    $admin = require_admin($pdo);
+    verify_csrf();
+    try {
+        if ($action === 'create_post') {
+            $title = trim((string) ($_POST['title'] ?? ''));
+            $caption = trim((string) ($_POST['caption'] ?? ''));
+            $category = gbox_post_normalize_category((string) ($_POST['category'] ?? ''));
+            $title = function_exists('mb_substr') ? mb_substr($title, 0, 160, 'UTF-8') : substr($title, 0, 160);
+            $caption = function_exists('mb_substr') ? mb_substr($caption, 0, 8000, 'UTF-8') : substr($caption, 0, 8000);
+            if ($title === '') throw new RuntimeException('Informe o título da postagem.');
+            $upload = $_FILES['media'] ?? [];
+            if ((int) ($upload['error'] ?? UPLOAD_ERR_NO_FILE) !== UPLOAD_ERR_OK || !is_uploaded_file((string) ($upload['tmp_name'] ?? ''))) {
+                throw new RuntimeException('Selecione um vídeo ou uma imagem válida. Confira os limites de upload da hospedagem.');
+            }
+            $size = (int) ($upload['size'] ?? 0);
+            if ($size < 1 || $size > 150 * 1024 * 1024) throw new RuntimeException('O arquivo deve ter até 150 MB.');
+            $finfo = new finfo(FILEINFO_MIME_TYPE);
+            $mime = (string) $finfo->file((string) $upload['tmp_name']);
+            $mediaTypes = [
+                'video/mp4' => ['video', 'mp4'], 'video/quicktime' => ['video', 'mov'],
+                'video/webm' => ['video', 'webm'], 'video/x-m4v' => ['video', 'mp4'],
+                'image/jpeg' => ['image', 'jpg'], 'image/png' => ['image', 'png'],
+                'image/webp' => ['image', 'webp'],
+            ];
+            if (!isset($mediaTypes[$mime])) throw new RuntimeException('Formato não permitido. Use MP4, MOV, WEBM, JPG, PNG ou WEBP.');
+            [$kind, $extension] = $mediaTypes[$mime];
+            $id = bin2hex(random_bytes(16));
+            $filename = $id . '.' . $extension;
+            $mediaRoot = dirname(__DIR__) . '/storage/post-media';
+            if (!is_dir($mediaRoot) && !mkdir($mediaRoot, 0750, true) && !is_dir($mediaRoot)) {
+                throw new RuntimeException('Não foi possível criar a pasta protegida de mídias.');
+            }
+            $target = $mediaRoot . '/' . $filename;
+            if (!move_uploaded_file((string) $upload['tmp_name'], $target)) throw new RuntimeException('Não foi possível armazenar a mídia.');
+            @chmod($target, 0640);
+            try {
+                $stmt = $pdo->prepare("INSERT INTO gbox_posts (id, title, caption, category, media_kind, media_filename, mime_type, file_size, status, created_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'draft', ?)");
+                $stmt->execute([$id, $title, $caption, $category, $kind, $filename, $mime, $size, (int) $admin['id']]);
+            } catch (Throwable $error) {
+                @unlink($target);
+                throw $error;
+            }
+            audit($pdo, (int) $admin['id'], 'post_created', $id, ['title' => $title, 'media_kind' => $kind, 'file_size' => $size]);
+            $_SESSION['flash_success'] = 'Postagem salva como rascunho. Revise e publique quando estiver pronta.';
+            redirect_to('/?page=posts');
+        }
+        if ($action === 'toggle_post') {
+            $id = strtolower(trim((string) ($_POST['post_id'] ?? '')));
+            if (!preg_match('/^[a-f0-9]{32}$/D', $id)) throw new RuntimeException('Postagem inválida.');
+            $stmt = $pdo->prepare('SELECT status FROM gbox_posts WHERE id = ?');
+            $stmt->execute([$id]);
+            $currentStatus = $stmt->fetchColumn();
+            if ($currentStatus === false) throw new RuntimeException('Postagem não encontrada.');
+            $publish = $currentStatus !== 'published';
+            $status = $publish ? 'published' : 'draft';
+            $stmt = $pdo->prepare("UPDATE gbox_posts SET status = ?, published_at = CASE WHEN ? = 'published' THEN COALESCE(published_at, UTC_TIMESTAMP()) ELSE published_at END, updated_at = UTC_TIMESTAMP() WHERE id = ?");
+            $stmt->execute([$status, $status, $id]);
+            audit($pdo, (int) $admin['id'], $publish ? 'post_published' : 'post_unpublished', $id);
+            $_SESSION['flash_success'] = $publish ? 'Postagem publicada no feed do aplicativo.' : 'Postagem retirada do feed.';
+            redirect_to('/?page=posts');
+        }
+        if ($action === 'delete_post') {
+            $id = strtolower(trim((string) ($_POST['post_id'] ?? '')));
+            if (!preg_match('/^[a-f0-9]{32}$/D', $id)) throw new RuntimeException('Postagem inválida.');
+            $stmt = $pdo->prepare('SELECT media_filename FROM gbox_posts WHERE id = ?');
+            $stmt->execute([$id]);
+            $filename = $stmt->fetchColumn();
+            if ($filename === false) throw new RuntimeException('Postagem não encontrada.');
+            $pdo->prepare('DELETE FROM gbox_posts WHERE id = ?')->execute([$id]);
+            if (preg_match('/^[a-f0-9]{32}\.(?:mp4|mov|webm|jpg|png|webp)$/D', (string) $filename)) {
+                @unlink(dirname(__DIR__) . '/storage/post-media/' . $filename);
+            }
+            audit($pdo, (int) $admin['id'], 'post_deleted', $id);
+            $_SESSION['flash_success'] = 'Postagem e mídia excluídas.';
+            redirect_to('/?page=posts');
+        }
+        if ($action === 'upload') {
+            $category = normalize_category((string) ($_POST['category'] ?? ''), $config);
+            if (!$category) throw new RuntimeException('Categoria inválida.');
+            $row = store_patch_upload($pdo, $config, $_FILES['package'] ?? [], trim((string) ($_POST['name'] ?? '')), $category, (int) ($_POST['rank'] ?? 0), $_FILES['preview'] ?? null);
+            audit($pdo, (int) $admin['id'], 'patch_uploaded', (string) $row['public_id'], ['name' => $row['name'], 'sha256' => $row['sha256']]);
+            $_SESSION['flash_success'] = 'Patch enviado como rascunho. Publique-o quando estiver pronto.';
+            redirect_to('/?page=patches');
+        }
+        if ($action === 'toggle_patch') {
+            $row = find_patch_by_public_id($pdo, (string) ($_POST['public_id'] ?? ''));
+            if (!$row) throw new RuntimeException('Patch não encontrado.');
+            $active = (int) $row['active'] ? 0 : 1;
+            $stmt = $pdo->prepare('UPDATE patches SET active = ?, updated_at = ? WHERE id = ?');
+            $stmt->execute([$active, now_utc(), $row['id']]);
+            audit($pdo, (int) $admin['id'], $active ? 'patch_published' : 'patch_unpublished', $row['public_id']);
+            $_SESSION['flash_success'] = $active ? 'Patch publicado no catálogo.' : 'Patch retirado do catálogo.';
+            redirect_to('/?page=patches');
+        }
+        if ($action === 'delete_patch') {
+            $row = find_patch_by_public_id($pdo, (string) ($_POST['public_id'] ?? ''));
+            if (!$row) throw new RuntimeException('Patch não encontrado.');
+            delete_patch($pdo, $row);
+            audit($pdo, (int) $admin['id'], 'patch_deleted', $row['public_id'], ['name' => $row['name']]);
+            $_SESSION['flash_success'] = 'Patch excluído.';
+            redirect_to('/?page=patches');
+        }
+        if ($action === 'update_patch') {
+            $row = find_patch_by_public_id($pdo, (string) ($_POST['public_id'] ?? ''));
+            if (!$row) throw new RuntimeException('Patch não encontrado.');
+            $name = substr(trim((string) ($_POST['name'] ?? '')), 0, 120);
+            $category = normalize_category((string) ($_POST['category'] ?? ''), $config);
+            $rank = max(0, min(9999, (int) ($_POST['rank'] ?? 0)));
+            if ($name === '') throw new RuntimeException('Informe um nome para o patch.');
+            if (!$category) throw new RuntimeException('Categoria inválida.');
+
+            $row = replace_patch_package(
+                $pdo,
+                $config,
+                $row,
+                $_FILES['package'] ?? [],
+                $name,
+                $category,
+                $rank,
+                $_FILES['preview'] ?? null
+            );
+            audit($pdo, (int) $admin['id'], 'patch_updated', (string) $row['public_id'], [
+                'name' => $row['name'],
+                'sha256' => $row['sha256'],
+                'package_uploaded' => (int) (($_FILES['package']['error'] ?? UPLOAD_ERR_NO_FILE) === UPLOAD_ERR_OK),
+                'preview_uploaded' => (int) (($_FILES['preview']['error'] ?? UPLOAD_ERR_NO_FILE) === UPLOAD_ERR_OK),
+            ]);
+            $_SESSION['flash_success'] = 'Patch atualizado. Sem novo pacote, o arquivo atual é preservado; uma nova imagem pode ser enviada separadamente.';
+            redirect_to('/?page=patches');
+        }
+        if ($action === 'create_verified_seller') {
+            require_admin_role($pdo, 'admin');
+            $username=trim((string)($_POST['username']??'')); $password=(string)($_POST['initial_password']??''); $tier=(string)($_POST['tier']??'');
+            if (!preg_match('/^[A-Za-z0-9_.-]{3,64}$/D',$username) || strlen($password)<12 || strlen($password)>200 || !in_array($tier,['pro','premium'],true)) throw new RuntimeException('Informe usuário válido, senha inicial com ao menos 12 caracteres e nível Pro/Premium.');
+            $pdo->prepare('INSERT INTO verified_sellers (username,username_key,password_hash,tier,active,created_by,created_at,updated_at) VALUES (?,?,?,?,1,?,UTC_TIMESTAMP(),UTC_TIMESTAMP())')->execute([$username,strtolower($username),password_hash($password,PASSWORD_DEFAULT),$tier,(int)$admin['id']]);
+            audit($pdo,(int)$admin['id'],'verified_seller_created',$username,['tier'=>$tier]); $_SESSION['flash_success']='Conta criada; entregue a senha inicial ao revendedor por canal seguro.'; redirect_to('/?page=verified_sellers');
+        }
+        if ($action === 'toggle_verified_seller' || $action === 'tier_verified_seller') {
+            require_admin_role($pdo, 'admin'); $id=(int)($_POST['seller_id']??0);
+            if($action==='toggle_verified_seller') $pdo->prepare('UPDATE verified_sellers SET active=1-active,updated_at=UTC_TIMESTAMP() WHERE id=?')->execute([$id]);
+            else { $tier=(string)($_POST['tier']??''); if(!in_array($tier,['pro','premium'],true)) throw new RuntimeException('Nível inválido.'); $pdo->prepare('UPDATE verified_sellers SET tier=?,updated_at=UTC_TIMESTAMP() WHERE id=?')->execute([$tier,$id]); }
+            audit($pdo,(int)$admin['id'],$action==='toggle_verified_seller'?'verified_seller_toggled':'verified_seller_tier_changed',(string)$id,['tier'=>$_POST['tier']??null]); redirect_to('/?page=verified_sellers');
+        }
+        if ($action === 'create_key') {
+            require_admin_role($pdo, 'admin');
+            $label = substr(trim((string) ($_POST['label'] ?? 'Cliente')), 0, 120) ?: 'Cliente';
+            $days = max(0, min(36500, (int) ($_POST['days'] ?? 30)));
+            $raw = 'GBOX-' . strtoupper(bin2hex(random_bytes(3))) . '-' . strtoupper(bin2hex(random_bytes(5)));
+            $expires = $days > 0 ? gmdate('Y-m-d H:i:s', time() + ($days * 86400)) : null;
+            $stmt = $pdo->prepare('INSERT INTO api_keys (key_hash, key_hint, label, expires_at, active, created_at, updated_at) VALUES (?, ?, ?, ?, 1, ?, ?)');
+            $stmt->execute([hash('sha256', $raw), substr($raw, -6), $label, $expires, now_utc(), now_utc()]);
+            audit($pdo, (int) $admin['id'], 'key_created', substr($raw, -6), ['label' => $label, 'days' => $days]);
+            $_SESSION['flash_success'] = 'Chave criada: ' . $raw . ' — copie agora, ela não será exibida novamente.';
+            redirect_to('/?page=keys');
+        }
+        if ($action === 'toggle_key') {
+            require_admin_role($pdo, 'admin');
+            $id = (int) ($_POST['key_id'] ?? 0);
+            $stmt = $pdo->prepare('UPDATE api_keys SET active = CASE WHEN active = 1 THEN 0 ELSE 1 END, updated_at = ? WHERE id = ?');
+            $stmt->execute([now_utc(), $id]);
+            audit($pdo, (int) $admin['id'], 'key_toggled', (string) $id);
+            redirect_to('/?page=keys');
+        }
+    } catch (Throwable $error) {
+        $_SESSION['flash_error'] = $error->getMessage();
+        $returnPage = in_array($action, ['create_verified_seller','toggle_verified_seller','tier_verified_seller'], true) ? 'verified_sellers' : (in_array($action, ['create_post', 'toggle_post', 'delete_post'], true) ? 'posts' : (($action === 'upload') ? 'upload' : (($action === 'update_patch') ? 'patches' : 'dashboard')));
+        redirect_to('/?page=' . $returnPage);
+    }
+}
+
+$fallbackCss = <<<'CSS'
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap');
+:root{--bg:#0d1117;--panel:#141a22;--panel-2:#19212c;--line:#263241;--text:#f4f7fb;--muted:#8d9aaa;--blue:#4c8dff;--blue-2:#2d63c8;--green:#2ed49a;--amber:#f5b942;--red:#ff6b7a;--shadow:0 20px 50px rgba(0,0,0,.24)}
+*{box-sizing:border-box}body{margin:0;background:radial-gradient(circle at 85% 0,#1a3155 0,transparent 29%),var(--bg);color:var(--text);font-family:Inter,system-ui,-apple-system,Segoe UI,sans-serif;font-size:14px}a{color:inherit;text-decoration:none}button,input,select,textarea{font:inherit}button{cursor:pointer}.shell{display:flex;min-height:100vh}.sidebar{width:248px;min-height:100vh;background:rgba(13,17,23,.9);border-right:1px solid var(--line);padding:24px 16px;position:sticky;top:0;height:100vh}.brand{display:flex;gap:11px;align-items:center;padding:2px 12px 28px}.brand-mark{width:32px;height:32px;border:2px solid var(--blue);border-radius:9px;display:grid;place-items:center;color:var(--blue);font-weight:800}.brand-text{font-weight:800;letter-spacing:.08em;font-size:13px}.brand-sub{color:var(--muted);font-size:10px;letter-spacing:.1em;margin-top:3px}.nav-label{font-size:10px;text-transform:uppercase;color:#5d6a7b;letter-spacing:.14em;margin:18px 12px 9px}.nav{display:grid;gap:4px}.nav a{display:flex;gap:11px;align-items:center;color:var(--muted);padding:11px 12px;border-radius:10px;transition:.18s}.nav a:hover,.nav a.active{color:var(--text);background:var(--panel-2)}.nav a.active{box-shadow:inset 3px 0 var(--blue)}.nav-icon{width:18px;text-align:center;color:var(--blue)}.side-footer{position:absolute;bottom:20px;left:24px;right:24px;color:var(--muted);font-size:11px}.status-dot{display:inline-block;width:7px;height:7px;border-radius:99px;background:var(--green);margin-right:7px}.main{flex:1;min-width:0}.topbar{height:72px;border-bottom:1px solid var(--line);display:flex;align-items:center;justify-content:space-between;padding:0 34px;background:rgba(13,17,23,.56);backdrop-filter:blur(16px)}.eyebrow{color:var(--muted);font-size:12px}.top-actions{display:flex;align-items:center;gap:14px}.avatar{width:34px;height:34px;border-radius:50%;background:linear-gradient(135deg,var(--blue),#8a5cff);display:grid;place-items:center;font-weight:800}.content{padding:34px;max-width:1420px;margin:0 auto}.title-row{display:flex;justify-content:space-between;align-items:flex-start;gap:20px;margin-bottom:28px}.title-row h1{margin:0;font-size:29px;letter-spacing:-.04em}.title-row p{margin:8px 0 0;color:var(--muted)}.button{border:1px solid transparent;border-radius:9px;padding:11px 16px;font-weight:700;display:inline-flex;align-items:center;gap:8px}.button-primary{background:var(--blue);color:#07111e}.button-primary:hover{background:#6ba0ff}.button-secondary{background:var(--panel-2);border-color:var(--line);color:var(--text)}.button-danger{background:rgba(255,107,122,.12);border-color:rgba(255,107,122,.3);color:#ff9aa5}.button-small{padding:7px 10px;font-size:12px}.cards{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:14px}.card{background:linear-gradient(135deg,rgba(25,33,44,.94),rgba(18,24,32,.94));border:1px solid var(--line);border-radius:14px;box-shadow:var(--shadow)}.metric{padding:20px}.metric-top{display:flex;justify-content:space-between;color:var(--muted);font-size:12px}.metric-value{font-size:29px;font-weight:800;margin-top:12px;letter-spacing:-.05em}.metric-note{color:var(--green);font-size:11px;margin-top:6px}.content-grid{display:grid;grid-template-columns:minmax(0,1.55fr) minmax(300px,.85fr);gap:18px;margin-top:18px}.panel{padding:22px}.panel h2{font-size:16px;margin:0}.panel-head{display:flex;justify-content:space-between;align-items:center;margin-bottom:18px;gap:15px}.muted{color:var(--muted)}.table-wrap{overflow:auto}.table{width:100%;border-collapse:collapse}.table th{text-align:left;color:#758398;font-size:11px;text-transform:uppercase;letter-spacing:.08em;font-weight:600;padding:10px 12px;border-bottom:1px solid var(--line)}.table td{padding:13px 12px;border-bottom:1px solid rgba(38,50,65,.62);vertical-align:middle}.table tr:last-child td{border-bottom:0}.patch-name{font-weight:700}.file-name{font-size:11px;color:var(--muted);margin-top:4px}.pill{display:inline-flex;align-items:center;padding:5px 8px;border-radius:999px;font-size:10px;font-weight:800;letter-spacing:.05em}.pill-green{color:var(--green);background:rgba(46,212,154,.12)}.pill-amber{color:var(--amber);background:rgba(245,185,66,.12)}.pill-red{color:var(--red);background:rgba(255,107,122,.12)}.pill-blue{color:#8cb5ff;background:rgba(76,141,255,.12)}.activity{display:grid;gap:14px}.activity-item{display:flex;gap:11px}.activity-line{width:2px;background:var(--line);position:relative}.activity-line:before{content:'';position:absolute;width:7px;height:7px;border-radius:50%;background:var(--blue);top:5px;left:-3px}.activity-text{font-size:12px}.activity-time{font-size:10px;color:var(--muted);margin-top:4px}.form-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:18px}.field{display:grid;gap:7px}.field.full{grid-column:1/-1}.field label{font-weight:700;font-size:12px}.field input,.field select,.field textarea{width:100%;border:1px solid var(--line);background:#0e141c;color:var(--text);border-radius:9px;padding:12px;outline:none}.field input:focus,.field select:focus,.field textarea:focus{border-color:var(--blue);box-shadow:0 0 0 3px rgba(76,141,255,.13)}.help{font-size:11px;color:var(--muted)}.form-actions{display:flex;gap:10px;margin-top:22px}.alert{padding:13px 15px;border-radius:10px;margin-bottom:18px;border:1px solid}.alert-success{background:rgba(46,212,154,.1);border-color:rgba(46,212,154,.28);color:#93f1d0}.alert-error{background:rgba(255,107,122,.1);border-color:rgba(255,107,122,.28);color:#ffb1ba}.empty{padding:36px 15px;text-align:center;color:var(--muted)}.login-wrap{min-height:100vh;display:grid;place-items:center;padding:25px;background:radial-gradient(circle at 50% 0,#1b3761 0,transparent 45%),var(--bg)}.login-card{width:min(430px,100%);padding:30px}.login-brand{margin-bottom:28px}.login-brand h1{font-size:22px;margin:0 0 8px}.login-brand p{color:var(--muted);margin:0;line-height:1.6}.login-card .field{margin-bottom:15px}.login-card .button{width:100%;justify-content:center;margin-top:8px}.notice{margin-top:20px;padding:13px;border-radius:9px;background:rgba(245,185,66,.09);border:1px solid rgba(245,185,66,.2);color:#f7d28a;font-size:11px;line-height:1.55}.upload-drop{border:1px dashed #3f5880;border-radius:12px;padding:30px;text-align:center;background:rgba(76,141,255,.05)}.upload-drop input{margin-top:15px}.preview{width:42px;height:42px;border-radius:8px;object-fit:cover;border:1px solid var(--line)}.inline{display:flex;align-items:center;gap:8px;flex-wrap:wrap}.search{max-width:280px}.code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px;color:#a9c8ff}.footer-note{color:var(--muted);font-size:11px;margin-top:25px}@media(max-width:1000px){.cards{grid-template-columns:repeat(2,minmax(0,1fr))}.content-grid{grid-template-columns:1fr}.sidebar{width:218px}}@media(max-width:720px){.shell{display:block}.sidebar{position:relative;height:auto;width:100%;min-height:auto;border-right:0;border-bottom:1px solid var(--line);padding:14px}.brand{padding-bottom:14px}.nav{display:flex;overflow:auto}.nav-label,.side-footer{display:none}.nav a{white-space:nowrap}.topbar{padding:0 18px}.content{padding:22px 16px}.title-row{display:block}.title-row .button{margin-top:18px}.cards{grid-template-columns:1fr 1fr}.form-grid{grid-template-columns:1fr}.field.full{grid-column:auto}.table{min-width:720px}}
+CSS;
+
+$page = (string) ($_GET['page'] ?? 'dashboard');
+$admin = current_admin($pdo);
+if (!$admin && $page !== 'login') {
+    $page = 'login';
+}
+if ($page === 'login') {
+    $error = $_SESSION['flash_error'] ?? null; unset($_SESSION['flash_error']);
+    ?><!doctype html><html lang="pt-BR"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Entrar — GBOX PATCH HUB</title><link rel="stylesheet" href="/assets/app.css"><style><?=$fallbackCss?></style></head><body><main class="login-wrap"><section class="card login-card"><div class="login-brand"><div class="brand"><div class="brand-mark">G</div><div><div class="brand-text">GBOX / PATCH HUB</div><div class="brand-sub">REMOTE DISTRIBUTION CONSOLE</div></div></div><h1>Acesso administrativo</h1><p>Publique e distribua seus patches sem depender do Telegram.</p></div><?php if($error): ?><div class="alert alert-error"><?=e($error)?></div><?php endif; ?><form method="post"><input type="hidden" name="action" value="login"><div class="field"><label>Usuário ou E-mail</label><input type="text" name="email" autocomplete="username" required></div><div class="field"><label>Senha</label><input type="password" name="password" autocomplete="current-password" required></div><button class="button button-primary" type="submit">Entrar no painel</button></form><div class="notice">Acesso restrito ao administrador cadastrado no banco de dados.</div></section></main></body></html><?php exit;
+}
+
+$flashSuccess = $_SESSION['flash_success'] ?? null; unset($_SESSION['flash_success']);
+$flashError = $_SESSION['flash_error'] ?? null; unset($_SESSION['flash_error']);
+$stats = [
+    'total' => (int) $pdo->query('SELECT COUNT(*) FROM patches')->fetchColumn(),
+    'published' => (int) $pdo->query('SELECT COUNT(*) FROM patches WHERE active = 1')->fetchColumn(),
+    'downloads' => (int) $pdo->query('SELECT COALESCE(SUM(downloads),0) FROM patches')->fetchColumn(),
+    'keys' => (int) $pdo->query('SELECT COUNT(*) FROM api_keys WHERE active = 1')->fetchColumn(),
+];
+$patches = $pdo->query('SELECT * FROM patches ORDER BY active DESC, category, rank_order, id DESC')->fetchAll();
+$socialPosts = [];
+$socialPostCategories = [];
+$socialPostsReady = true;
+try {
+    $socialPosts = $pdo->query("SELECT p.*, (SELECT COUNT(*) FROM gbox_post_likes l WHERE l.post_id = p.id) AS likes, (SELECT COUNT(*) FROM gbox_post_comments c WHERE c.post_id = p.id AND c.status = 'visible') AS comments, (SELECT COUNT(*) FROM gbox_post_events e WHERE e.post_id = p.id AND e.event_type = 'view') AS views, (SELECT COUNT(*) FROM gbox_post_events e WHERE e.post_id = p.id AND e.event_type = 'share') AS shares FROM gbox_posts p ORDER BY p.created_at DESC LIMIT 200")->fetchAll();
+    $socialPostCategories = $pdo->query("SELECT DISTINCT category FROM gbox_posts ORDER BY category ASC")->fetchAll(PDO::FETCH_COLUMN);
+} catch (Throwable $error) {
+    $socialPostsReady = false;
+}
+$logs = $pdo->query('SELECT l.*, a.name AS admin_name FROM audit_logs l LEFT JOIN admins a ON a.id = l.admin_id ORDER BY l.id DESC LIMIT 40')->fetchAll();
+$keys = $pdo->query('SELECT * FROM api_keys ORDER BY id DESC LIMIT 100')->fetchAll();
+$csrf = csrf_token();
+if ($page === 'edit_patch') {
+    $editPatch = find_patch_by_public_id($pdo, (string) ($_GET['id'] ?? ''));
+    if (!$editPatch) {
+        $_SESSION['flash_error'] = 'Patch não encontrado.';
+        redirect_to('/?page=patches');
+    }
+}
+$labels = ['dashboard' => 'Dashboard', 'patches' => 'Patches', 'posts' => 'Postagens', 'upload' => 'Upload', 'keys' => 'Chaves', 'logs' => 'Logs', 'settings' => 'Configurações', 'verified_sellers' => 'Revendedores verificados'];
+if (($admin['role'] ?? '') === 'admin') $labels['global_chat'] = 'Chat global';
+$title = $page === 'edit_patch' ? 'Editar patch' : ($labels[$page] ?? 'Dashboard');
+?><!doctype html><html lang="pt-BR"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title><?=e($title)?> — GBOX PATCH HUB</title><link rel="stylesheet" href="/assets/app.css"><style><?=$fallbackCss?></style></head><body><div class="shell"><aside class="sidebar"><div class="brand"><div class="brand-mark">G</div><div><div class="brand-text">GBOX / PATCH HUB</div><div class="brand-sub">REMOTE DISTRIBUTION</div></div></div><div class="nav-label">Console</div><nav class="nav"><?php foreach($labels as $key=>$label): ?><a class="<?=($page===$key?'active':'')?>" href="/?page=<?=$key?>"><span class="nav-icon"><?=['dashboard'=>'◈','patches'=>'▣','posts'=>'▤','upload'=>'↑','keys'=>'⌁','logs'=>'≡','settings'=>'⚙','verified_sellers'=>'✓','global_chat'=>'◉'][$key]?></span><?=e($label)?></a><?php endforeach; ?></nav><div class="side-footer"><span class="status-dot"></span>API online<br><span style="margin-left:14px">uploads.gboxiosvip.com.br</span></div></aside><main class="main"><header class="topbar"><div><div class="eyebrow">GBOX PATCH HUB / <?=$title?></div></div><div class="top-actions"><span class="muted"><?=e($admin['name'])?></span><div class="avatar"><?=e(strtoupper(substr($admin['name'],0,1)))?></div><form method="post"><input type="hidden" name="action" value="logout"><input type="hidden" name="_csrf" value="<?=e($csrf)?>"><button class="button button-secondary button-small" type="submit">Sair</button></form></div></header><section class="content"><?php if($flashSuccess): ?><div class="alert alert-success"><?=e($flashSuccess)?></div><?php endif; ?><?php if($flashError): ?><div class="alert alert-error"><?=e($flashError)?></div><?php endif; ?><?php if($page==='dashboard'): ?><div class="title-row"><div><h1>Controle de distribuição</h1><p>Publique uma vez. Distribua com controle.</p></div><a class="button button-primary" href="/?page=upload">＋ Novo upload</a></div><div class="cards"><div class="card metric"><div class="metric-top"><span>Patches cadastrados</span><span>▣</span></div><div class="metric-value"><?=$stats['total']?></div><div class="metric-note">base local</div></div><div class="card metric"><div class="metric-top"><span>No catálogo</span><span>●</span></div><div class="metric-value"><?=$stats['published']?></div><div class="metric-note">publicados agora</div></div><div class="card metric"><div class="metric-top"><span>Downloads</span><span>↓</span></div><div class="metric-value"><?=$stats['downloads']?></div><div class="metric-note">entregas registradas</div></div><div class="card metric"><div class="metric-top"><span>Chaves ativas</span><span>⌁</span></div><div class="metric-value"><?=$stats['keys']?></div><div class="metric-note">acessos liberados</div></div></div><div class="content-grid"><section class="card panel"><div class="panel-head"><h2>Últimos patches</h2><a class="button button-secondary button-small" href="/?page=patches">Ver todos</a></div><?php if(!$patches): ?><div class="empty">Nenhum patch cadastrado. Comece pelo primeiro upload.</div><?php else: ?><div class="table-wrap"><table class="table"><thead><tr><th>Patch</th><th>Categoria</th><th>Status</th><th>Downloads</th></tr></thead><tbody><?php foreach(array_slice($patches,0,6) as $p): ?><tr><td><div class="patch-name"><?=e($p['name'])?></div><div class="file-name"><?=e($p['filename'])?></div></td><td><span class="pill pill-blue"><?=e($p['category'])?></span></td><td><span class="pill <?=((int)$p['active']?'pill-green':'pill-amber')?>"><?=((int)$p['active']?'PUBLICADO':'RASCUNHO')?></span></td><td><?=number_format((int)$p['downloads'],0,',','.')?></td></tr><?php endforeach; ?></tbody></table></div><?php endif; ?></section><section class="card panel"><div class="panel-head"><h2>Atividade recente</h2><a class="button button-secondary button-small" href="/?page=logs">Logs</a></div><div class="activity"><?php if(!$logs): ?><div class="empty">Nenhuma atividade ainda.</div><?php else: foreach(array_slice($logs,0,6) as $l): ?><div class="activity-item"><div class="activity-line"></div><div class="activity-text"><strong><?=e($l['action'])?></strong><div class="muted"><?=e($l['subject'] ?? '')?></div><div class="activity-time"><?=e($l['created_at'])?></div></div></div><?php endforeach; endif; ?></div></section></div><?php elseif($page==='edit_patch'): ?><div class="title-row"><div><h1>Editar patch</h1><p>Altere os dados do patch. O envio de um novo pacote é opcional.</p></div><a class="button button-secondary" href="/?page=patches">Voltar</a></div><section class="card panel"><form method="post" enctype="multipart/form-data"><input type="hidden" name="action" value="update_patch"><input type="hidden" name="_csrf" value="<?=e($csrf)?>"><input type="hidden" name="public_id" value="<?=e($editPatch['public_id'])?>"><div class="form-grid"><div class="field"><label>Nome exibido</label><input name="name" maxlength="120" value="<?=e($editPatch['name'])?>" required></div><div class="field"><label>Categoria</label><select name="category" required><?php foreach($config['categories'] as $cat): ?><option value="<?=e($cat)?>" <?=((string)$editPatch['category']===(string)$cat?'selected':'')?>><?=e($cat)?></option><?php endforeach; ?></select></div><div class="field"><label>Rank</label><input type="number" name="rank" value="<?=e($editPatch['rank_order'])?>" min="0" max="9999"><span class="help">Menor rank aparece primeiro dentro da categoria.</span></div><div class="field"><label>Nova imagem de prévia <span class="muted">(opcional)</span></label><input type="file" name="preview" accept=".jpg,.jpeg,.png,.webp"><span class="help">JPG, PNG ou WEBP até 8 MB. Deixe vazio para manter a imagem atual.</span></div><div class="field full"><label>Substituir arquivo .3105 <span class="muted">(opcional)</span></label><div class="upload-drop"><strong>Envie um pacote apenas se quiser trocar o conteúdo do patch</strong><div class="help">Sem novo arquivo, pacote, SHA-256, ID, status e downloads são preservados.</div><input type="file" name="package" accept=".3105"><div class="help">Arquivo atual: <?=e($editPatch['filename'])?></div></div></div></div><div class="form-actions"><button class="button button-primary" type="submit">Salvar alterações</button><a class="button button-secondary" href="/?page=patches">Cancelar</a></div></form></section><?php elseif($page==='upload'): ?><div class="title-row"><div><h1>Novo upload</h1><p>Valide e organize um pacote antes de colocá-lo no catálogo.</p></div></div><section class="card panel"><form method="post" enctype="multipart/form-data"><input type="hidden" name="action" value="upload"><input type="hidden" name="_csrf" value="<?=e($csrf)?>"><div class="form-grid"><div class="field"><label>Nome exibido</label><input name="name" maxlength="120" placeholder="Patch FF Normal" required><span class="help">Nome visível no catálogo do aplicativo.</span></div><div class="field"><label>Categoria</label><select name="category" required><?php foreach($config['categories'] as $cat): ?><option><?=e($cat)?></option><?php endforeach; ?></select></div><div class="field"><label>Rank</label><input type="number" name="rank" value="1" min="0" max="9999"><span class="help">Menor rank aparece primeiro dentro da categoria.</span></div><div class="field"><label>Imagem de prévia <span class="muted">(opcional)</span></label><input type="file" name="preview" accept=".jpg,.jpeg,.png,.webp"><span class="help">JPG, PNG ou WEBP até 8 MB.</span></div><div class="field full"><label>Pacote .3105</label><div class="upload-drop"><div style="font-size:27px;color:var(--blue)">↑</div><strong>Selecione o arquivo de patch</strong><div class="help">O servidor exige extensão .3105 e cabeçalho 3105PATCH.</div><input type="file" name="package" data-package accept=".3105" required><div class="help" data-file-name>Nenhum arquivo selecionado</div></div></div></div><div class="form-actions"><button class="button button-primary" type="submit">Validar e enviar</button><a class="button button-secondary" href="/?page=patches">Cancelar</a></div></form></section><?php elseif($page==='patches'): ?><div class="title-row"><div><h1>Catálogo de patches</h1><p>Gerencie arquivos, publicação e disponibilidade para o aplicativo.</p></div><a class="button button-primary" href="/?page=upload">＋ Novo upload</a></div><section class="card panel"><div class="table-wrap"><table class="table"><thead><tr><th>Patch</th><th>Categoria</th><th>Rank</th><th>Arquivo / SHA-256</th><th>Status</th><th>Ações</th></tr></thead><tbody><?php if(!$patches): ?><tr><td colspan="6"><div class="empty">Nenhum patch cadastrado.</div></td></tr><?php else: foreach($patches as $p): ?><tr><td><div class="inline"><?php if(!empty($p['preview_path'])&&is_file($p['preview_path'])):?><img class="preview" src="/api/v1/catalog/image/<?=e($p['public_id'])?>?t=<?=e(issue_download_token($pdo,(int)$p['id'],10))?>" alt=""><?php endif; ?><div><div class="patch-name"><?=e($p['name'])?></div><div class="file-name"><?=e($p['public_id'])?></div></div></div></td><td><span class="pill pill-blue"><?=e($p['category'])?></span></td><td><?=number_format((int)$p['rank_order'])?></td><td><div><?=number_format((int)$p['file_size']/1024/1024,2,',','.')?> MB</div><div class="code"><?=e(substr($p['sha256'],0,18))?>…</div></td><td><span class="pill <?=((int)$p['active']?'pill-green':'pill-amber')?>"><?=((int)$p['active']?'PUBLICADO':'RASCUNHO')?></span></td><td><div class="inline"><a class="button button-secondary button-small" href="/?page=edit_patch&id=<?=e(rawurlencode((string)$p['public_id']))?>">Editar</a><form method="post"><input type="hidden" name="action" value="toggle_patch"><input type="hidden" name="_csrf" value="<?=e($csrf)?>"><input type="hidden" name="public_id" value="<?=e($p['public_id'])?>"><button class="button button-secondary button-small" type="submit"><?=((int)$p['active']?'Despublicar':'Publicar')?></button></form><form method="post" data-confirm="Excluir este patch definitivamente?"><input type="hidden" name="action" value="delete_patch"><input type="hidden" name="_csrf" value="<?=e($csrf)?>"><input type="hidden" name="public_id" value="<?=e($p['public_id'])?>"><button class="button button-danger button-small" type="submit">Excluir</button></form></div></td></tr><?php endforeach; endif; ?></tbody></table></div></section><?php elseif($page==='posts'): ?><?php require __DIR__ . '/partials/posts_admin.php'; ?><?php elseif($page==='keys'): ?><div class="title-row"><div><h1>Chaves de acesso</h1><p>Crie credenciais para clientes e para o futuro catálogo do aplicativo.</p></div></div><section class="content-grid"><section class="card panel"><div class="panel-head"><h2>Gerar nova chave</h2></div><?php if($admin['role']!=='admin'): ?><div class="alert alert-error">Somente administradores podem criar ou desativar chaves.</div><?php else: ?><form method="post"><input type="hidden" name="action" value="create_key"><input type="hidden" name="_csrf" value="<?=e($csrf)?>"><div class="field"><label>Identificação</label><input name="label" placeholder="Cliente / teste"></div><div class="field" style="margin-top:15px"><label>Validade em dias</label><input type="number" name="days" value="30" min="0" max="36500"><span class="help">Use 0 para vitalícia.</span></div><div class="form-actions"><button class="button button-primary" type="submit">Gerar chave</button></div></form><?php endif; ?></section><section class="card panel"><div class="panel-head"><h2>Chaves emitidas</h2></div><div class="table-wrap"><table class="table"><thead><tr><th>Hint</th><th>Identificação</th><th>Validade</th><th>Status</th><th></th></tr></thead><tbody><?php if(!$keys): ?><tr><td colspan="5"><div class="empty">Nenhuma chave criada.</div></td></tr><?php else: foreach($keys as $k): ?><tr><td class="code">…<?=e($k['key_hint'])?></td><td><?=e($k['label'])?></td><td><?=e($k['expires_at']?:'vitalícia')?></td><td><span class="pill <?=((int)$k['active']?'pill-green':'pill-red')?>"><?=((int)$k['active']?'ATIVA':'REVOGADA')?></span></td><td><?php if($admin['role']==='admin'): ?><form method="post"><input type="hidden" name="action" value="toggle_key"><input type="hidden" name="_csrf" value="<?=e($csrf)?>"><input type="hidden" name="key_id" value="<?=e($k['id'])?>"><button class="button button-secondary button-small" type="submit"><?=((int)$k['active']?'Revogar':'Ativar')?></button></form><?php endif; ?></td></tr><?php endforeach; endif; ?></tbody></table></div></section></div><?php elseif($page==='logs'): ?><div class="title-row"><div><h1>Logs de auditoria</h1><p>Histórico das ações do painel e entregas feitas pela API.</p></div></div><section class="card panel"><div class="table-wrap"><table class="table"><thead><tr><th>Data</th><th>Ação</th><th>Responsável</th><th>Alvo</th><th>Metadados</th></tr></thead><tbody><?php foreach($logs as $l): ?><tr><td class="muted"><?=e($l['created_at'])?></td><td><span class="pill pill-blue"><?=e($l['action'])?></span></td><td><?=e($l['admin_name']??'API')?></td><td class="code"><?=e($l['subject']??'')?></td><td class="code"><?=e((string)($l['metadata']??''))?></td></tr><?php endforeach; ?></tbody></table></div></section><?php elseif($page==='verified_sellers'): ?><?php require dirname(__DIR__).'/public/partials/verified_sellers_admin.php'; ?><?php elseif($page==='global_chat'): ?><?php require dirname(__DIR__).'/public/partials/global_chat_admin.php'; ?><?php elseif($page==='settings'): ?><div class="title-row"><div><h1>Configurações</h1><p>Referências de integração e estado atual do serviço.</p></div></div><div class="content-grid"><section class="card panel"><div class="panel-head"><h2>Endpoints</h2></div><p class="muted">Catálogo</p><div class="code">/api/v1/catalog</div><p class="muted">Download</p><div class="code">/api/v1/catalog/download/{id}?t={token}</div><p class="muted">Validação</p><div class="code">/api/v1/keys/validate</div><p class="muted">Saúde</p><div class="code">/health</div></section><section class="card panel"><div class="panel-head"><h2>Ambiente</h2></div><p><span class="pill pill-green">ONLINE</span></p><p class="muted">Domínio configurado</p><div class="code"><?=e($config['app']['base_url'])?></div><p class="muted">App ID</p><div class="code"><?=e($config['app']['app_id'])?></div><p><a class="button button-primary button-small" href="/apps.php">Gerenciar aplicativos / IPAs</a> <a class="button button-secondary button-small" href="/control.php">Controles remotos legados</a></p><p class="footer-note">A API de licenças existente permanece separada. A integração com o seu ZIP será feita somente depois que este portal estiver validado.</p></section></div><?php else: ?><div class="alert alert-error">Página não encontrada.</div><?php endif; ?></section></main></div><script src="/assets/app.js"></script></body></html>
