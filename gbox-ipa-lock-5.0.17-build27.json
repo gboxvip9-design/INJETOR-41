@@ -1,0 +1,13 @@
+{
+  "active": false,
+  "version_control": {
+    "enforced": true,
+    "latest_version": "5.0.17",
+    "latest_build": "27",
+    "minimum_version": "5.0.17",
+    "minimum_build": "27",
+    "message": "Uma nova versão é obrigatória. Atualize para continuar usando o aplicativo.",
+    "download_url": "SUBSTITUA_PELA_URL_DIRETA_DA_IPA_5_0_16_BUILD_27",
+    "whatsapp_url": "https://whatsapp.com/channel/0029VbC4Nlc2ER6YstkeMR38"
+  }
+}
