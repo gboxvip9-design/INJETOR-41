@@ -1,0 +1,65 @@
+name: Descompactar FILZA
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'FILZA-COMPLETO-COMPATIBILIDADE-ATUALIZADA.zip'
+
+permissions:
+  contents: write
+
+jobs:
+  descompactar:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Baixar o repositório
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Localizar e extrair o ZIP
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          ZIP='FILZA-COMPLETO-COMPATIBILIDADE-ATUALIZADA.zip'
+          test -f "$ZIP" || { echo "Arquivo não encontrado: $ZIP"; exit 1; }
+
+          rm -rf .extract-temp
+          mkdir -p .extract-temp
+          unzip -q -o "$ZIP" -d .extract-temp
+
+          # Remove apenas o ZIP e o diretório temporário.
+          rm -f "$ZIP"
+
+          # Se o ZIP tiver uma única pasta na raiz, aplaina seu conteúdo.
+          shopt -s dotglob nullglob
+          entries=(.extract-temp/*)
+          if [ "${#entries[@]}" -eq 1 ] && [ -d "${entries[0]}" ]; then
+            cp -a "${entries[0]}"/. .
+          else
+            cp -a .extract-temp/. .
+          fi
+
+          rm -rf .extract-temp
+
+          # Nunca remove a configuração do GitHub Actions.
+          git restore --staged .github/workflows 2>/dev/null || true
+
+      - name: Publicar arquivos extraídos
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -A
+          git reset -- .github/workflows 2>/dev/null || true
+
+          if git diff --cached --quiet; then
+            echo 'Nenhuma alteração para publicar.'
+          else
+            git commit -m 'Descompactar FILZA-COMPLETO-COMPATIBILIDADE-ATUALIZADA.zip'
+            git push origin HEAD:main
+          fi
